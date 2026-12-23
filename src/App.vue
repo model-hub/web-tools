@@ -8,14 +8,19 @@ export default {
   components: {
     RouterView,
     MenuBar
+  },
+  computed: {
+    isWidePage() {
+      return Boolean(this.$route.meta?.wide)
+    }
   }
 }
 </script>
 
 <template>
   <div class="app-container">
-    <MenuBar />
-    <div class="content">
+    <MenuBar :wide="isWidePage" />
+    <div class="content" :class="{ 'content--wide': isWidePage }">
       <RouterView />
     </div>
   </div>
@@ -36,5 +41,10 @@ export default {
   margin: 0 auto;
   width: 100%;
   box-sizing: border-box;
+}
+
+.content--wide {
+  max-width: none;
+  padding: 16px;
 }
 </style>

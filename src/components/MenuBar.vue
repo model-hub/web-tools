@@ -1,6 +1,6 @@
 <template>
   <div class="menu-bar">
-    <div class="menu-container">
+    <div class="menu-container" :class="{ 'menu-container--wide': wide }">
       <div class="logo" @click="navigateTo('/')">
         <span>Tools</span>
       </div>
@@ -30,6 +30,12 @@ import { Document, Connection, List, DataLine } from '@element-plus/icons-vue'
 
 export default {
   name: 'MenuBar',
+  props: {
+    wide: {
+      type: Boolean,
+      default: false
+    }
+  },
   components: {
     Document,
     Connection,
@@ -96,6 +102,10 @@ export default {
   align-items: center;
   height: 48px;
   padding: 0 16px;
+}
+
+.menu-container--wide {
+  max-width: none;
 }
 
 .logo {
@@ -170,4 +180,4 @@ export default {
     font-size: 20px;
   }
 }
-</style> 
+</style>

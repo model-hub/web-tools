@@ -43,7 +43,8 @@ const routes = [
     name: 'LogParser',
     component: LogParser,
     meta: {
-      title: '日志解析工具'
+      title: '日志解析工具',
+      wide: true
     }
   }
 ]

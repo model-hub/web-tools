@@ -1,562 +1,858 @@
 <script>
-// 导入 Element Plus 的消息组件
-import { ElMessage } from 'element-plus'
-// 导入 xlsx 库用于 Excel 导出
-import * as XLSX from 'xlsx'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { markRaw, toRaw } from 'vue'
+import { copyText } from '@/assets/js/utils'
+import { parseLogText, toDisplayText } from '@/assets/js/logParser'
+import {
+  analyzeExcelLongCells,
+  createExcelExportResult
+} from '@/assets/js/excelExport'
+import LogResultTable from '@/components/log-parser/LogResultTable.vue'
 
-// 常量定义
-const DEBOUNCE_DELAY = 500 // 防抖延迟时间（毫秒）
-const MIN_COLUMN_WIDTH = 220 // 列最小宽度
-const DEFAULT_TABLE_NAME = '查询结果' // 默认表格名称
+const DEBOUNCE_DELAY = 500
+const DEFAULT_TABLE_NAME = '查询结果'
+const MAX_JSON_FILE_SIZE = 100 * 1024 * 1024
+const LARGE_INPUT_FILE_THRESHOLD = 256 * 1024
+const PARSE_WORKER_TIMEOUT = 60000
+const EXPORT_WORKER_TIMEOUT = 120000
 
-// 组件定义
+const hasFilePayload = (event) =>
+  Array.from(event.dataTransfer?.types || []).includes('Files')
+
+const readFileText = (file) => {
+  if (typeof file.text === 'function') {
+    return file.text()
+  }
+
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'))
+    reader.readAsText(file)
+  })
+}
+
+const formatFileSize = (bytes) => {
+  const size = Number(bytes) || 0
+
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / 1024 / 1024).toFixed(2)} MB`
+}
+
 export default {
   name: 'LogParserView',
-  // 数据定义
+  components: {
+    LogResultTable
+  },
   data() {
     return {
-      inputJson: '', // 输入的 JSON 字符串
-      tableData: [], // 解析后的数据
-      columns:[], // 列定义
-      tableName: '', // 表格名称
-      hasValidData: false, // 是否有有效数据
-      parseTimer: null, // 解析定时器
-      selectedColumn: null, // 当前选中的列 (为 'ALL' 时表示全选)
-      selectedRows: [], // 选中的行
-      isResizing: false, // 是否正在调整列宽
-      resizeColumnIndex: -1, // 正在调整的列索引
-      startX: 0, // 调整开始时的鼠标X坐标
-      startWidth: 0 // 调整开始时的列宽度
+      inputJson: '',
+      largeFileName: '',
+      largeFileSize: 0,
+      isReadingFile: false,
+      isParsing: false,
+      parseError: '',
+      tableData: [],
+      columns: [],
+      tableName: '',
+      hasValidData: false,
+      parseTimer: null,
+      parseRequestId: 0,
+      parseWorker: null,
+      selectedColumn: null,
+      selectedRows: [],
+      isExporting: false,
+      exportWorker: null,
+      exportRequestId: 0,
+      isDraggingFile: false
     }
   },
-  // 监听器
+  computed: {
+    isBusy() {
+      return this.isReadingFile || this.isParsing
+    },
+    formattedInputLength() {
+      return this.inputJson.length.toLocaleString('zh-CN')
+    },
+    sourceSizeText() {
+      if (this.largeFileName) {
+        return formatFileSize(this.largeFileSize)
+      }
+
+      return `${this.formattedInputLength} 字符`
+    },
+    largeFileSizeText() {
+      return formatFileSize(this.largeFileSize)
+    }
+  },
   watch: {
     inputJson: {
-      handler: 'autoParse', // 输入变化时自动解析
-      immediate: true // 初始时立即执行
+      handler: 'autoParse',
+      immediate: true
     }
   },
-  // 生命周期钩子 - 组件挂载后
-  mounted() {
-    // 监听键盘事件
-    document.addEventListener('keydown', this.handleKeyDown)
-    // 监听文档点击事件
-    document.addEventListener('click', this.handleDocumentClick)
-    // 监听鼠标移动和释放事件，用于列宽调整
-    document.addEventListener('mousemove', this.handleMouseMove)
-    document.addEventListener('mouseup', this.handleMouseUp)
+  created() {
+    this._largeFileText = ''
+    this._fileReadId = 0
+    this._parsePendingRequests = new Map()
+    this._exportPreloadHandle = null
+    this._exportPreloadType = ''
+    this._dragDepth = 0
   },
-  // 生命周期钩子 - 组件卸载前
+  mounted() {
+    document.addEventListener('keydown', this.handleKeyDown)
+    document.addEventListener('click', this.handleDocumentClick)
+  },
   beforeUnmount() {
-    // 移除事件监听器
+    this._fileReadId += 1
+    this.parseRequestId += 1
+    this.clearParseTimer()
+    this.cancelExportWorkerPreload()
+    this.disposeParseWorker()
+    this.disposeExportWorker()
     document.removeEventListener('keydown', this.handleKeyDown)
     document.removeEventListener('click', this.handleDocumentClick)
-    // 移除鼠标事件监听器
-    document.removeEventListener('mousemove', this.handleMouseMove)
-    document.removeEventListener('mouseup', this.handleMouseUp)
   },
-  // 方法定义
   methods: {
-    // 处理键盘事件
-    handleKeyDown(e) {
-      // 当按下 Ctrl+C 且有选中项时，复制数据
-      if (e.ctrlKey && e.key === 'c' && this.selectedColumn) {
-        this.copyColumnData()
-      }
+    clearParseTimer() {
+      if (!this.parseTimer) return
+      clearTimeout(this.parseTimer)
+      this.parseTimer = null
     },
-
-    // 处理文档点击事件
-    handleDocumentClick(e) {
-      // 检查点击的元素是否在表头内
-      const tableHeader = e.target.closest('.table-header')
-      // 如果不在表头内，取消选中列
-      if (!tableHeader) {
-        this.selectedColumn = null
-      }
-    },
-
-    // 自动解析（带防抖）
     autoParse() {
-      // 清除之前的定时器
-      if (this.parseTimer) {
-        clearTimeout(this.parseTimer)
-      }
-      
-      // 设置新的定时器
+      if (this.largeFileName) return
+
+      this.clearParseTimer()
       this.parseTimer = setTimeout(() => {
-        // 如果输入不为空，解析 JSON
+        this.parseTimer = null
+
+        if (this.largeFileName) return
+
         if (this.inputJson.trim()) {
           this.parseJson(false)
         } else {
-          // 否则清空表格
+          this.parseRequestId += 1
+          this.isParsing = false
+          this.parseError = ''
           this.clearTable()
         }
       }, DEBOUNCE_DELAY)
     },
+    async parseJson(showMessage = true) {
+      this.clearParseTimer()
 
-    // 解析 JSON
-    parseJson(showMessage = true) {
-      // 检查输入是否为空
-      if (!this.inputJson.trim()) {
-        showMessage && ElMessage.warning('请输入 JSON 内容')
+      const sourceText = this.largeFileName ? this._largeFileText : this.inputJson
+
+      if (!String(sourceText).trim()) {
+        if (showMessage) {
+          ElMessage.warning('请输入或导入 JSON 内容')
+        }
+        return false
+      }
+
+      return this.performParse(sourceText, showMessage)
+    },
+    async performParse(sourceText, showMessage) {
+      const requestId = ++this.parseRequestId
+      this.isParsing = true
+      this.parseError = ''
+
+      try {
+        const result = await this.parseInWorker(sourceText, requestId)
+
+        if (requestId !== this.parseRequestId) {
+          return false
+        }
+
+        this.selectedRows = []
+        this.selectedColumn = null
+        this.columns = result.columns
+        this.tableData = result.rows
+        this.tableName = result.tableName || DEFAULT_TABLE_NAME
+        this.hasValidData = true
+        this.parseError = ''
+        this.scheduleExportWorkerPreload()
+
+        if (showMessage) {
+          ElMessage.success(`解析成功，共 ${this.tableData.length} 条数据`)
+        }
+
+        return true
+      } catch (error) {
+        if (requestId !== this.parseRequestId) {
+          return false
+        }
+
+        const message = error instanceof Error ? error.message : String(error)
+        this.parseError = message
+
+        if (showMessage) {
+          ElMessage.error(message)
+        }
+
+        return false
+      } finally {
+        if (requestId === this.parseRequestId) {
+          this.isParsing = false
+        }
+      }
+    },
+    prepareParseWorker() {
+      if (this.parseWorker || typeof Worker === 'undefined') return
+
+      try {
+        const worker = new Worker(new URL('../workers/logParser.worker.js', import.meta.url), {
+          type: 'module'
+        })
+
+        worker.addEventListener('message', this.handleParseWorkerMessage)
+        worker.addEventListener('error', this.handleParseWorkerError)
+        worker.addEventListener('messageerror', this.handleParseWorkerMessageError)
+        this.parseWorker = markRaw(worker)
+      } catch (error) {
+        console.warn('日志解析 Worker 初始化失败，将使用主线程解析:', error)
+        this.parseWorker = null
+      }
+    },
+    terminateParseWorker() {
+      if (!this.parseWorker) return
+
+      this.parseWorker.removeEventListener('message', this.handleParseWorkerMessage)
+      this.parseWorker.removeEventListener('error', this.handleParseWorkerError)
+      this.parseWorker.removeEventListener('messageerror', this.handleParseWorkerMessageError)
+      this.parseWorker.terminate()
+      this.parseWorker = null
+    },
+    disposeParseWorker() {
+      const pendingRequests = Array.from(this._parsePendingRequests?.values() || [])
+      this._parsePendingRequests?.clear()
+
+      pendingRequests.forEach(({ timeoutId, reject }) => {
+        clearTimeout(timeoutId)
+        reject(new Error('解析已取消'))
+      })
+      this.terminateParseWorker()
+    },
+    fallbackPendingParseRequests() {
+      const pendingRequests = Array.from(this._parsePendingRequests.values())
+      this._parsePendingRequests.clear()
+      this.terminateParseWorker()
+
+      pendingRequests.forEach(({ timeoutId, text, resolve, reject }) => {
+        clearTimeout(timeoutId)
+
+        try {
+          resolve(parseLogText(text))
+        } catch (error) {
+          reject(error)
+        }
+      })
+    },
+    handleParseWorkerMessage({ data }) {
+      if (!data || !this._parsePendingRequests?.has(data.requestId)) return
+
+      const pending = this._parsePendingRequests.get(data.requestId)
+      this._parsePendingRequests.delete(data.requestId)
+      clearTimeout(pending.timeoutId)
+
+      if (data.ok) {
+        pending.resolve({
+          columns: data.columns,
+          rows: data.rows,
+          tableName: data.tableName
+        })
+      } else {
+        pending.reject(new Error(data.error || '解析 JSON 失败'))
+      }
+    },
+    handleParseWorkerError(event) {
+      console.warn('日志解析 Worker 异常，回退到主线程解析:', event)
+      this.fallbackPendingParseRequests()
+    },
+    handleParseWorkerMessageError(event) {
+      console.warn('日志解析 Worker 消息异常，回退到主线程解析:', event)
+      this.fallbackPendingParseRequests()
+    },
+    parseInWorker(text, requestId) {
+      this.prepareParseWorker()
+
+      if (!this.parseWorker) {
+        return Promise.resolve().then(() => parseLogText(text))
+      }
+
+      const worker = this.parseWorker
+
+      return new Promise((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+          const pending = this._parsePendingRequests.get(requestId)
+          if (!pending) return
+
+          this._parsePendingRequests.delete(requestId)
+          this.terminateParseWorker()
+
+          try {
+            resolve(parseLogText(text))
+          } catch (error) {
+            reject(error)
+          }
+        }, PARSE_WORKER_TIMEOUT)
+
+        this._parsePendingRequests.set(requestId, {
+          resolve,
+          reject,
+          text,
+          timeoutId
+        })
+
+        try {
+          worker.postMessage({ requestId, text })
+        } catch (error) {
+          console.warn('提交日志解析任务失败，回退到主线程解析:', error)
+          this.fallbackPendingParseRequests()
+        }
+      })
+    },
+    triggerFileSelect() {
+      this.$refs.fileInput?.click()
+    },
+    handleFileChange(event) {
+      const [file] = event.target.files || []
+      event.target.value = ''
+      if (file) {
+        this.loadJsonFile(file)
+      }
+    },
+    handleDragEnter(event) {
+      if (!hasFilePayload(event)) return
+      event.preventDefault()
+      this._dragDepth += 1
+      this.isDraggingFile = true
+    },
+    handleDragOver(event) {
+      if (!hasFilePayload(event)) return
+      event.preventDefault()
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'copy'
+      }
+    },
+    handleDragLeave(event) {
+      if (!this.isDraggingFile) return
+      event.preventDefault()
+      this._dragDepth = Math.max(0, this._dragDepth - 1)
+      if (this._dragDepth === 0) {
+        this.isDraggingFile = false
+      }
+    },
+    handleFileDrop(event) {
+      const files = event.dataTransfer?.files || []
+
+      if (!hasFilePayload(event) && files.length === 0) return
+
+      event.preventDefault()
+      this._dragDepth = 0
+      this.isDraggingFile = false
+      const [file] = files
+
+      if (file) {
+        this.loadJsonFile(file)
+      } else {
+        ElMessage.warning('未检测到可导入的文件')
+      }
+    },
+    async loadJsonFile(file) {
+      if (file.size > MAX_JSON_FILE_SIZE) {
+        this._fileReadId += 1
+        this.parseRequestId += 1
+        this.isReadingFile = false
+        this.isParsing = false
+        ElMessage.error(`文件过大，最大支持 ${formatFileSize(MAX_JSON_FILE_SIZE)}`)
         return
       }
 
+      const fileReadId = ++this._fileReadId
+      this.clearParseTimer()
+      this.parseRequestId += 1
+      this.isParsing = false
+      this.isReadingFile = true
+      this.parseError = ''
+
       try {
-        // 解析 JSON
-        const parsed = JSON.parse(this.inputJson)
-        // 验证并获取响应数据
-        const response = this.validateAndGetResponse(parsed)
-        
-        // 如果响应数据无效，返回
-        if (!response) return
+        const rawText = await readFileText(file)
+        if (fileReadId !== this._fileReadId) return
 
-        // 提取列信息
-        this.columns = this.extractColumns(response.columnInfos)
-        // 提取表格数据
-        this.tableData = this.extractTableData(response.resultData)
-        // 设置表格名称
-        this.tableName = response.statementObject || DEFAULT_TABLE_NAME
-        // 设置有有效数据标志
-        this.hasValidData = true
+        const text = rawText.replace(/^\uFEFF/, '')
+        const isLargeFile = file.size > LARGE_INPUT_FILE_THRESHOLD
 
-        // 显示成功消息
-        showMessage && ElMessage.success(`解析成功，共 ${this.tableData.length} 条数据`)
-      } catch (e) {
-        // 解析失败
-        console.error('解析失败:', e)
-        if (showMessage) {
-          ElMessage.error('JSON 解析失败：' + e.message)
+        if (isLargeFile) {
+          this.largeFileName = file.name
+          this.largeFileSize = file.size
+          this._largeFileText = text
+          this.inputJson = ''
+        } else {
+          this.largeFileName = ''
+          this.largeFileSize = 0
+          this._largeFileText = ''
+          this.inputJson = text
+          await this.$nextTick()
+          if (fileReadId !== this._fileReadId) return
         }
-        // 清空表格
-        this.clearTable()
+
+        this.clearParseTimer()
+        this.isReadingFile = false
+        await this.performParse(text, true)
+      } catch (error) {
+        if (fileReadId !== this._fileReadId) return
+
+        const message = error instanceof Error ? error.message : String(error)
+        this.parseError = `读取文件失败：${message}`
+        ElMessage.error(this.parseError)
+      } finally {
+        if (fileReadId === this._fileReadId) {
+          this.isReadingFile = false
+        }
       }
     },
-
-    // 验证并获取响应数据
-    validateAndGetResponse(parsed) {
-      // 检查是否包含必要的数据结构
-      if (!parsed.data?.messageData?.executionInfos) {
-        ElMessage.error('JSON 格式不正确，缺少必要的数据结构')
-        this.clearTable()
-        return null
-      }
-
-      // 获取执行信息
-      const executionInfos = parsed.data.messageData.executionInfos
-      
-      // 检查是否包含响应数据
-      if (!executionInfos[0]?.response) {
-        ElMessage.error('未找到响应数据')
-        this.clearTable()
-        return null
-      }
-
-      // 获取响应数据
-      const response = executionInfos[0].response
-      
-      // 检查是否包含列定义
-      if (!response.columnInfos || !Array.isArray(response.columnInfos)) {
-        ElMessage.error('未找到列定义信息')
-        this.clearTable()
-        return null
-      }
-
-      // 检查是否包含数据信息
-      if (!response.resultData || !Array.isArray(response.resultData)) {
-        ElMessage.error('未找到数据信息')
-        this.clearTable()
-        return null
-      }
-
-      // 返回响应数据
-      return response
+    handleManualInput() {
+      this.parseError = ''
     },
-
-    // 提取列信息
-    extractColumns(columnInfos) {
-      // 映射列信息为表格列定义
-      return columnInfos.map(col => ({
-        prop: col.columnName, // 列属性名
-        label: col.columnName, // 列显示名称
-        minWidth: MIN_COLUMN_WIDTH // 列最小宽度
-      }))
-    },
-
-    // 提取表格数据
-    extractTableData(resultData) {
-      // 映射结果数据为表格行数据
-      return resultData.map(row => {
-        const rowData = {}
-        // 遍历列定义，提取对应的数据
-        this.columns.forEach(col => {
-          const cellData = row[col.prop]
-          if (cellData) {
-            // 如果有数据，使用值；否则使用空字符串
-            rowData[col.prop] = cellData.value !== null && cellData.value !== undefined ? cellData.value : ''
-          } else {
-            // 如果没有数据，使用空字符串
-            rowData[col.prop] = ''
-          }
-        })
-        return rowData
+    clearAll() {
+      this.clearParseTimer()
+      this._fileReadId += 1
+      this.parseRequestId += 1
+      this.isParsing = false
+      this.isReadingFile = false
+      this.parseError = ''
+      this.largeFileName = ''
+      this.largeFileSize = 0
+      this._largeFileText = ''
+      this.inputJson = ''
+      this.clearTable()
+      this.$nextTick(() => {
+        if (!this.inputJson) {
+          this.clearParseTimer()
+        }
       })
     },
-
-    // 清空所有内容
-    clearAll() {
-      // 清空输入
-      this.inputJson = ''
-      // 清空表格
-      this.clearTable()
-      // 清除定时器
-      if (this.parseTimer) {
-        clearTimeout(this.parseTimer)
-      }
-    },
-
-    // 清空表格
     clearTable() {
-      // 清空数据
       this.tableData = []
-      this.columns =[]
+      this.columns = []
       this.tableName = ''
       this.hasValidData = false
       this.selectedColumn = null
+      this.selectedRows = []
     },
-
-    // 处理全选点击
-    handleSelectAll() {
-      this.selectedColumn = this.selectedColumn === 'ALL' ? null : 'ALL'
-    },
-
-    // 处理表头点击
-    handleHeaderClick(column) {
-      // 切换列的选中状态
-      this.selectedColumn = this.selectedColumn === column.prop ? null : column.prop
-    },
-
-    // 复制数据到剪贴板
-    copyColumnData() {
-      // 如果没有选中列，返回
-      if (!this.selectedColumn) return
-      
-      let copyText = ''
-
-      if (this.selectedColumn === 'ALL') {
-        // 全选：复制整个表格的数据（带表头）
-        const headers = this.columns.map(col => col.label).join('\t')
-        const rows = this.tableData.map(row => {
-          const rowData = []
-          this.columns.forEach(col => {
-            const value = row[col.prop]
-            rowData.push(value !== null && value !== undefined ? String(value) : '')
-          })
-          return rowData.join('\t')
-        })
-        copyText = [headers, ...rows].join('\n')
-      } else {
-        // 单列：提取选中列的数据
-        copyText = this.tableData.map(row => {
-          const value = row[this.selectedColumn]
-          // 确保值是字符串类型
-          const stringValue = value !== null && value !== undefined ? String(value) : ''
-          // 直接返回字符串值，不做额外处理
-          return stringValue
-        }).join('\n')
+    handleKeyDown(event) {
+      if (event.key.toLowerCase() !== 'c' || (!event.ctrlKey && !event.metaKey) || event.altKey) {
+        return
       }
-      
-      // 复制到剪贴板
-      navigator.clipboard.writeText(copyText).then(() => {
-        const msg = this.selectedColumn === 'ALL' 
-          ? `已复制全部 ${this.tableData.length} 条数据到剪贴板`
-          : `已复制单列 ${this.tableData.length} 条数据到剪贴板`
-        ElMessage.success(msg)
-      }).catch(err => {
-        console.error('复制失败:', err)
-        ElMessage.error('复制失败，请手动复制')
-      })
-    },
-    
-    // 处理单个单元格的复制
-    handleCellCopy(event) {
-      // 当用户在单元格内按 Ctrl+C 时，直接复制单元格内容
-      if (event.ctrlKey && event.key === 'c') {
-        const textarea = event.target
-        textarea.select()
-        // 浏览器会自动处理复制，保留换行符
-      }
-    },
-    
-    // 开始调整列宽
-    startResize(event, columnIndex) {
+
+      const target = event.target
+      const isEditable =
+        target instanceof HTMLElement &&
+        (target.matches('input, textarea, select') ||
+          target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"]')))
+
+      if (isEditable || !this.selectedColumn) return
+
       event.preventDefault()
-      this.isResizing = true
-      this.resizeColumnIndex = columnIndex
-      this.startX = event.clientX
-      
-      // 获取当前列的宽度
-      const th = event.target.closest('th')
-      if (th) {
-        this.startWidth = th.offsetWidth
-      }
-      
-      // 更改鼠标样式
-      document.body.style.cursor = 'col-resize'
+      this.$refs.resultTable?.copySelectedColumn()
     },
-    
-    // 处理鼠标移动
-    handleMouseMove(event) {
-      if (!this.isResizing) return
-      
-      const deltaX = event.clientX - this.startX
-      const newWidth = Math.max(MIN_COLUMN_WIDTH, this.startWidth + deltaX)
-      
-      // 更新列宽度
-      if (this.resizeColumnIndex >= 0 && this.resizeColumnIndex < this.columns.length) {
-        this.columns[this.resizeColumnIndex].minWidth = newWidth
+    handleDocumentClick(event) {
+      const target = event.target
+      const tableHeader = target instanceof Element ? target.closest('.table-header') : null
+
+      if (!tableHeader) {
+        this.selectedColumn = null
       }
     },
-    
-    // 处理鼠标释放
-    handleMouseUp(event) {
-      if (this.isResizing) {
-        this.isResizing = false
-        this.resizeColumnIndex = -1
-        // 恢复鼠标样式
-        document.body.style.cursor = ''
-      }
-    },
-    
-    // 处理鼠标悬停在列边界
-    handleMouseOver(event) {
-      const th = event.target.closest('th')
-      if (!th) return
-      
-      // 检查鼠标是否在列边界
-      const rect = th.getBoundingClientRect()
-      const mouseX = event.clientX - rect.left
-      
-      // 如果鼠标在列边界附近，更改鼠标样式
-      if (mouseX > rect.width - 5 && mouseX < rect.width) {
-        th.style.cursor = 'col-resize'
-      } else {
-        th.style.cursor = ''
-      }
-    },
-    
-    // 处理单行选择
-    handleRowSelect(row, event) {
-      const checked = event.target.checked
-      if (checked) {
-        if (!this.selectedRows.includes(row)) {
-          this.selectedRows.push(row)
-        }
-      } else {
-        const index = this.selectedRows.indexOf(row)
-        if (index > -1) {
-          this.selectedRows.splice(index, 1)
-        }
-      }
-    },
-    
-    // 处理全选
-    handleSelectAllRows(event) {
-      const checked = event.target.checked
-      if (checked) {
-        this.selectedRows = [...this.tableData]
-      } else {
-        this.selectedRows = []
-      }
-    },
-    
-    // 复制为 INSERT 语句
-    copyAsInsertStatement() {
+    async copyAsInsertStatement() {
       if (this.selectedRows.length === 0) return
-      
+
       const tableName = this.tableName || DEFAULT_TABLE_NAME
-      const columns = this.columns.map(col => col.prop).join(', ')
-      
-      const insertStatements = this.selectedRows.map(row => {
-        const values = this.columns.map(col => {
-          const value = row[col.prop]
+      const columns = this.columns.map((column) => column.prop).join(', ')
+      const insertStatements = this.selectedRows.map((row) => {
+        const values = this.columns.map((column) => {
+          const value = row[column.prop]
+
           if (value === null || value === undefined || value === '') {
             return 'NULL'
-          } else if (typeof value === 'string') {
-            // 转义单引号
-            const escapedValue = value.replace(/'/g, "''")
-            return `'${escapedValue}'`
-          } else {
-            return value
           }
-        }).join(', ')
-        
-        return `INSERT INTO ${tableName} (${columns}) VALUES (${values});`
+
+          if (typeof value === 'number' || typeof value === 'boolean') {
+            return String(value)
+          }
+
+          return `'${toDisplayText(value).replace(/'/g, "''")}'`
+        })
+
+        return `INSERT INTO ${tableName} (${columns}) VALUES (${values.join(', ')});`
       })
-      
-      const copyText = insertStatements.join('\n')
-      
-      // 复制到剪贴板
-      navigator.clipboard.writeText(copyText).then(() => {
-        ElMessage.success(`已复制 ${this.selectedRows.length} 条数据的 INSERT 语句到剪贴板`)
-      }).catch(err => {
-        console.error('复制失败:', err)
-        ElMessage.error('复制失败，请手动复制')
+
+      try {
+        await copyText(insertStatements.join('\n'))
+        ElMessage.success(`已复制 ${this.selectedRows.length} 条数据的 INSERT 语句`)
+      } catch (error) {
+        console.error('复制失败:', error)
+        ElMessage.error('复制失败，请检查浏览器剪贴板权限')
+      }
+    },
+    cancelExportWorkerPreload() {
+      if (this._exportPreloadHandle === null) return
+
+      if (this._exportPreloadType === 'idle' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(this._exportPreloadHandle)
+      } else {
+        clearTimeout(this._exportPreloadHandle)
+      }
+
+      this._exportPreloadHandle = null
+      this._exportPreloadType = ''
+    },
+    scheduleExportWorkerPreload() {
+      if (this.exportWorker || this._exportPreloadHandle !== null) return
+
+      const preload = () => {
+        this._exportPreloadHandle = null
+        this._exportPreloadType = ''
+
+        if (this.hasValidData) {
+          this.prepareExportWorker()
+        }
+      }
+
+      if (typeof window.requestIdleCallback === 'function') {
+        this._exportPreloadType = 'idle'
+        this._exportPreloadHandle = window.requestIdleCallback(preload, { timeout: 2500 })
+      } else {
+        this._exportPreloadType = 'timeout'
+        this._exportPreloadHandle = window.setTimeout(preload, 1200)
+      }
+    },
+    prepareExportWorker() {
+      if (this.exportWorker || typeof Worker === 'undefined') return
+
+      try {
+        const worker = new Worker(new URL('../workers/excelExport.worker.js', import.meta.url), {
+          type: 'module'
+        })
+
+        worker.addEventListener(
+          'error',
+          () => {
+            if (this.exportWorker === worker) {
+              this.disposeExportWorker()
+            }
+          },
+          { once: true }
+        )
+
+        this.exportWorker = markRaw(worker)
+      } catch (error) {
+        console.warn('Excel 导出 Worker 初始化失败，将使用主线程导出:', error)
+        this.exportWorker = null
+      }
+    },
+    disposeExportWorker() {
+      if (!this.exportWorker) return
+      this.exportWorker.terminate()
+      this.exportWorker = null
+    },
+    cloneRowsForWorker(rows, columns) {
+      return rows.map((row) => {
+        const rawRow = toRaw(row)
+        const clonedRow = {}
+
+        columns.forEach((column) => {
+          const value = rawRow[column.prop]
+          clonedRow[column.prop] =
+            value && typeof value === 'object' ? toRaw(value) : value
+        })
+
+        return clonedRow
       })
     },
-    
-    // 导出为 Excel
-    exportToExcel() {
-      if (this.selectedRows.length === 0) return
-      
-      // 准备导出数据
-      const exportData = this.selectedRows.map(row => {
-        const rowData = {}
-        this.columns.forEach(col => {
-          rowData[col.label] = row[col.prop]
-        })
-        return rowData
+    createExcelBuffer(columns, rows, sheetName) {
+      this.cancelExportWorkerPreload()
+      this.prepareExportWorker()
+
+      if (!this.exportWorker) {
+        return createExcelExportResult({ columns, rows, sheetName })
+      }
+
+      const worker = this.exportWorker
+      const requestId = ++this.exportRequestId
+      const workerColumns = columns.map(({ prop, label }) => ({ prop, label }))
+      const workerRows = this.cloneRowsForWorker(rows, columns)
+
+      return new Promise((resolve, reject) => {
+        const fallbackToMainThread = () => {
+          this.disposeExportWorker()
+          createExcelExportResult({ columns, rows, sheetName }).then(resolve, reject)
+        }
+
+        const cleanup = () => {
+          clearTimeout(timeoutId)
+          worker.removeEventListener('message', handleMessage)
+          worker.removeEventListener('error', handleError)
+          worker.removeEventListener('messageerror', handleMessageError)
+        }
+
+        const handleMessage = ({ data }) => {
+          if (!data || data.requestId !== requestId) return
+          cleanup()
+
+          if (data.ok) {
+            resolve({
+              buffer: data.buffer,
+              continuationColumnCount: data.continuationColumnCount || 0
+            })
+          } else {
+            reject(new Error(data.error || '生成 Excel 文件失败'))
+          }
+        }
+
+        const handleError = (error) => {
+          cleanup()
+          console.warn('Excel 导出 Worker 异常，回退到主线程导出:', error)
+          fallbackToMainThread()
+        }
+
+        const handleMessageError = (error) => {
+          cleanup()
+          console.warn('Excel 导出 Worker 消息异常，回退到主线程导出:', error)
+          fallbackToMainThread()
+        }
+
+        const timeoutId = setTimeout(() => {
+          cleanup()
+          this.disposeExportWorker()
+          reject(new Error('生成 Excel 文件超时，请重试'))
+        }, EXPORT_WORKER_TIMEOUT)
+
+        worker.addEventListener('message', handleMessage)
+        worker.addEventListener('error', handleError)
+        worker.addEventListener('messageerror', handleMessageError)
+
+        try {
+          worker.postMessage({ requestId, columns: workerColumns, rows: workerRows, sheetName })
+        } catch (error) {
+          cleanup()
+          console.warn('提交 Excel 导出任务失败，回退到主线程导出:', error)
+          fallbackToMainThread()
+        }
       })
-      
-      // 创建工作簿
-      const wb = XLSX.utils.book_new()
-      // 创建工作表
-      const ws = XLSX.utils.json_to_sheet(exportData)
-      // 将工作表添加到工作簿
-      XLSX.utils.book_append_sheet(wb, ws, '数据')
-      
-      // 生成文件名
-      const fileName = `${this.tableName || '数据'}_${new Date().getTime()}.xlsx`
-      // 导出文件
-      XLSX.writeFile(wb, fileName)
-      
-      // 显示成功消息
-      ElMessage.success(`已导出 ${this.selectedRows.length} 条数据到 Excel 文件`)
+    },
+    buildExcelFileName(tableName) {
+      const safeTableName = String(tableName || '数据')
+        .replace(/[\\/:*?"<>|\r\n]+/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
+
+      return `${safeTableName || '数据'}_${Date.now()}.xlsx`
+    },
+    downloadExcelFile(buffer, fileName) {
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      })
+      const downloadUrl = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+
+      link.href = downloadUrl
+      link.download = fileName
+      link.style.display = 'none'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 60000)
+    },
+    async confirmLongCellExport(columns, rows) {
+      const summary = analyzeExcelLongCells(columns, rows)
+
+      if (summary.overLimitCellCount === 0) return true
+
+      try {
+        await ElMessageBox.confirm(
+          `检测到 ${summary.overLimitCellCount.toLocaleString('zh-CN')} 个单元格超过 Excel 单格 32,767 字符上限（最长 ${summary.maxLength.toLocaleString('zh-CN')} 字符）。 Excel 格式无法在单个单元格中保存这些内容，为完整保留且不截断，将继续以“（续N）”列写入全部内容。`,
+          '超长内容导出提示',
+          {
+            confirmButtonText: '继续导出',
+            cancelButtonText: '取消',
+            type: 'warning',
+            distinguishCancelAndClose: true
+          }
+        )
+        return true
+      } catch {
+        return false
+      }
+    },
+    async exportToExcel() {
+      if (this.isExporting || this.selectedRows.length === 0 || this.columns.length === 0) {
+        return
+      }
+
+      const selectedRows = this.selectedRows.map((row) => toRaw(row))
+      const columns = this.columns.slice()
+      const tableName = this.tableName
+      this.isExporting = true
+
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+
+        const canContinue = await this.confirmLongCellExport(columns, selectedRows)
+        if (!canContinue) return
+
+        const { buffer, continuationColumnCount } = await this.createExcelBuffer(
+          columns,
+          selectedRows,
+          '数据'
+        )
+        const fileName = this.buildExcelFileName(tableName)
+        this.downloadExcelFile(buffer, fileName)
+
+        const continuationMessage =
+          continuationColumnCount > 0
+            ? `，${continuationColumnCount} 个超长续列已完整保留`
+            : ''
+        ElMessage.success(`已导出 ${selectedRows.length} 条数据${continuationMessage}`)
+      } catch (error) {
+        console.error('导出 Excel 失败:', error)
+        ElMessage.error(`导出 Excel 失败：${error.message || '未知错误'}`)
+      } finally {
+        this.isExporting = false
+      }
     }
   }
 }
 </script>
 
 <template>
-  <!-- 页面容器 -->
-  <div class="page-container">
-    <!-- 卡片容器 -->
+  <div
+    class="page-container"
+    @dragenter="handleDragEnter"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleFileDrop"
+  >
     <div class="card">
-      <!-- 按钮组 -->
-      <div class="button-group">
-        <el-button type="primary" @click="parseJson(true)">立即解析</el-button>
-        <el-button type="primary" @click="clearAll">清空</el-button>
+      <input
+        ref="fileInput"
+        class="hidden-file-input"
+        type="file"
+        accept=".json,application/json"
+        @change="handleFileChange"
+      />
+
+      <div class="page-header">
+        <div class="page-heading">
+          <h2>日志解析</h2>
+          <p>解析日志查询返回的 JSON，支持大文件、分页筛选、完整内容查看与 Excel 导出。</p>
+        </div>
+        <div class="button-group">
+          <el-button :disabled="isBusy" @click="triggerFileSelect">选择 JSON 文件</el-button>
+          <el-button type="primary" :loading="isParsing" :disabled="isReadingFile" @click="parseJson(true)">
+            {{ isParsing ? '正在解析...' : '立即解析' }}
+          </el-button>
+          <el-button :disabled="isBusy" @click="clearAll">清空</el-button>
+        </div>
       </div>
-      
-      <!-- JSON 输入区域 -->
-      <div class="input-section">
-        <h3>JSON 输入</h3>
+
+      <section class="input-section">
+        <div class="section-heading">
+          <h3>JSON 输入</h3>
+          <span v-if="!largeFileName && inputJson" class="input-count">
+            {{ formattedInputLength }} 字符
+          </span>
+        </div>
+
+        <div v-if="largeFileName" class="large-file-panel">
+          <div class="large-file-badge">JSON</div>
+          <div class="large-file-meta">
+            <strong>{{ largeFileName }}</strong>
+            <span>{{ largeFileSizeText }} · 已直接读取，避免超大文本填入输入框造成卡顿</span>
+          </div>
+          <el-button type="primary" plain :loading="isParsing" @click="parseJson(true)">
+            重新解析
+          </el-button>
+        </div>
+
         <el-input
+          v-else
           v-model="inputJson"
+          class="json-input"
           type="textarea"
-          :rows="3"
-          placeholder="请输入日志返回的 JSON 数据...（输入后自动解析）"
+          :rows="4"
+          :disabled="isReadingFile"
+          placeholder="请输入日志返回的 JSON 数据，或拖放 .json 文件到页面中（输入后自动解析）"
+          @input="handleManualInput"
         />
-      </div>
-      
-      <!-- 表格区域 -->
-      <div class="table-section">
-        <!-- 表格标题 -->
-        <h3 v-if="tableName">{{ tableName }}</h3>
-        <h3 v-else>解析结果</h3>
-        
-        <!-- 操作按钮 -->
-        <div v-if="hasValidData" class="table-actions">
-          <el-button 
-            type="primary" 
-            @click="copyAsInsertStatement"
-            :disabled="selectedRows.length === 0"
-          >
-            复制为 INSERT 语句
-          </el-button>
-          <el-button 
-            type="success" 
-            @click="exportToExcel"
-            :disabled="selectedRows.length === 0"
-          >
-            导出为 Excel
-          </el-button>
+
+        <div class="input-feedback">
+          <span v-if="isReadingFile" class="feedback-reading">正在读取文件...</span>
+          <span v-else-if="isParsing" class="feedback-parsing">
+            正在后台解析 {{ sourceSizeText }}...
+          </span>
+          <span v-else-if="parseError" class="feedback-error">{{ parseError }}</span>
+          <span v-else class="feedback-tip">
+            支持粘贴 JSON、选择文件或直接拖放文件；解析失败时会保留上一次有效结果。
+          </span>
         </div>
-        
-        <!-- 空状态提示 -->
+      </section>
+
+      <section class="table-section">
+        <div class="section-heading table-section-heading">
+          <div class="table-title-group">
+            <h3>{{ tableName || '解析结果' }}</h3>
+            <span v-if="hasValidData" class="table-meta">
+              {{ tableData.length.toLocaleString('zh-CN') }} 行 · {{ columns.length }} 列
+            </span>
+          </div>
+
+          <div v-if="hasValidData" class="table-actions">
+            <el-button
+              type="primary"
+              plain
+              :disabled="selectedRows.length === 0"
+              @click="copyAsInsertStatement"
+            >
+              复制为 INSERT 语句
+            </el-button>
+            <el-button
+              type="success"
+              :loading="isExporting"
+              :disabled="selectedRows.length === 0 || isExporting"
+              @click="exportToExcel"
+            >
+              {{ isExporting ? '正在导出...' : '导出为 Excel' }}
+            </el-button>
+          </div>
+        </div>
+
         <div v-if="!hasValidData" class="empty-tip">
-          <div class="empty-content">请输入 JSON 数据</div>
+          <div class="empty-content">
+            <div class="empty-title">{{ isParsing ? '正在解析 JSON...' : '等待解析日志' }}</div>
+            <div class="empty-desc">选择或拖入 JSON 文件，或粘贴内容后自动解析</div>
+          </div>
         </div>
-        
-        <!-- 表格容器 -->
-        <div v-else class="table-container">
-          <table class="custom-table">
-            <!-- 表头 -->
-            <thead class="table-header">
-              <tr>
-                <!-- 左上角全选单元格 -->
-                <th 
-                  class="select-all-header"
-                  :class="{ 'selected-header': selectedColumn === 'ALL' }"
-                  @click="handleSelectAll"
-                  title="点击全选表格"
-                >
-                  <input 
-                    type="checkbox" 
-                    :checked="selectedRows.length === tableData.length && tableData.length > 0"
-                    @change="handleSelectAllRows"
-                    @click.stop
-                  />
-                </th>
-                <!-- 数据列的表头 -->
-                <th 
-                  v-for="(col, index) in columns" 
-                  :key="col.prop"
-                  :style="{ minWidth: col.minWidth + 'px' }"
-                  :class="{ 'selected-header': selectedColumn === col.prop || selectedColumn === 'ALL' }"
-                  @click="handleHeaderClick(col)"
-                  @mousedown="startResize($event, index)"
-                  @mousemove="handleMouseOver"
-                >
-                  {{ col.label }}
-                </th>
-              </tr>
-            </thead>
-            <!-- 表格内容 -->
-            <tbody>
-              <tr v-for="(row, rowIndex) in tableData" :key="rowIndex" :class="{ 'selected-row': selectedRows.includes(row) }">
-                <!-- 选择列 -->
-                <td 
-                  class="row-index-cell"
-                  :class="{ 'selected-column': selectedColumn === 'ALL' }"
-                >
-                  <input 
-                    type="checkbox" 
-                    :checked="selectedRows.includes(row)"
-                    @change="handleRowSelect(row, $event)"
-                  />
-                </td>
-                <!-- 数据列 -->
-                <td 
-                  v-for="col in columns" 
-                  :key="col.prop"
-                  :class="{ 'selected-column': selectedColumn === col.prop || selectedColumn === 'ALL' }"
-                >
-                  <textarea 
-                    :value="row[col.prop]"
-                    readonly
-                    class="cell-input"
-                    @keydown="handleCellCopy"
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        
-        <!-- 数据信息 -->
-        <div v-if="hasValidData && tableData.length > 0" class="data-info">
-          共 {{ tableData.length }} 条数据
+
+        <LogResultTable
+          v-else
+          ref="resultTable"
+          v-model:selected-rows="selectedRows"
+          v-model:selected-column="selectedColumn"
+          :columns="columns"
+          :rows="tableData"
+        />
+      </section>
+
+      <div v-if="isDraggingFile" class="drop-overlay">
+        <div class="drop-overlay-content">
+          <div class="drop-icon">JSON</div>
+          <strong>松开鼠标导入 JSON 文件</strong>
+          <span>文件会直接读取并在后台解析</span>
         </div>
       </div>
     </div>
@@ -564,336 +860,347 @@ export default {
 </template>
 
 <style scoped>
-/* 页面容器样式 */
 .page-container {
-  padding: 16px;
-  height: calc(100vh - 48px);
   display: flex;
   flex-direction: column;
-}
-
-/* 卡片容器样式 */
-.card {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--bg-white);
-  border-radius: 8px;
-  box-shadow: var(--box-shadow-light);
-  padding: 16px;
+  height: calc(100vh - 80px);
+  min-height: 600px;
+  margin-bottom: 0;
+  padding: 0;
   overflow: hidden;
+  background-color: transparent;
+  border-radius: 0;
+  box-shadow: none;
 }
 
-/* 按钮组样式 */
-.button-group {
-  margin-bottom: 12px;
-  display: flex;
-  gap: 8px;
-  height: 32px;
-}
-
-/* 输入区域样式 */
-.input-section {
-  margin-bottom: 12px;
-  display: flex;
-  flex-direction: column;
-}
-
-/* 表格区域样式 */
-.table-section {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
+.page-container > .card {
   position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  margin: 0;
+  padding: 16px 18px 14px;
   overflow: hidden;
+  background-color: var(--bg-white);
+  border: 1px solid rgba(220, 223, 230, 0.72);
+  border-radius: var(--border-radius);
+  box-shadow: var(--box-shadow-light);
+  transition: none;
 }
 
-/* 标题样式 */
-.input-section h3,
-.table-section h3 {
-  margin-bottom: 10px;
+.page-container > .card:hover {
+  box-shadow: var(--box-shadow-light);
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.page-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.page-heading {
+  min-width: 0;
+}
+
+.page-heading h2 {
+  color: var(--text-primary);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.page-heading p {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.button-group,
+.table-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.button-group :deep(.el-button + .el-button),
+.table-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.input-section {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 22px;
+}
+
+.section-heading h3 {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.input-count,
+.table-meta {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.json-input :deep(.el-textarea__inner) {
+  min-height: 92px !important;
+  max-height: 28vh;
+  padding: 10px 12px;
+  color: var(--text-primary);
+  font-family: 'Consolas', 'Monaco', 'Microsoft YaHei', monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  background-color: #fbfdff;
+  resize: vertical;
+}
+
+.large-file-panel {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 72px;
+  padding: 12px 14px;
+  background-color: #f4f9ff;
+  border: 1px dashed #a8d1ff;
+  border-radius: var(--border-radius);
+}
+
+.large-file-badge {
+  display: grid;
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  background-color: var(--primary-color);
+  border-radius: 8px;
+}
+
+.large-file-meta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.large-file-meta strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.large-file-meta span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.input-feedback {
+  display: flex;
+  align-items: center;
+  min-height: 20px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.feedback-reading,
+.feedback-parsing {
+  color: var(--primary-color);
+  font-weight: 500;
+}
+
+.feedback-error {
+  color: var(--danger-color);
+  overflow-wrap: anywhere;
+}
+
+.feedback-tip {
+  color: var(--text-secondary);
+}
+
+.table-section {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 9px;
+  min-height: 0;
+}
+
+.table-section-heading {
+  flex-shrink: 0;
+}
+
+.table-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.table-title-group h3 {
+  max-width: min(60vw, 720px);
+}
+
+.empty-tip {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 220px;
+  background: linear-gradient(180deg, #fbfdff 0%, #f7f9fc 100%);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--border-radius);
+}
+
+.empty-content {
+  padding: 24px;
+  text-align: center;
+}
+
+.empty-title {
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.empty-desc {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background-color: rgba(236, 245, 255, 0.94);
+  border: 2px dashed var(--primary-color);
+  border-radius: var(--border-radius);
+  backdrop-filter: blur(2px);
+}
+
+.drop-overlay-content {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 7px;
+  padding: 24px 36px;
+  color: var(--primary-color);
+  text-align: center;
+  background-color: rgba(255, 255, 255, 0.92);
+  border-radius: var(--border-radius);
+  box-shadow: var(--box-shadow);
+}
+
+.drop-icon {
+  display: grid;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 2px;
+  place-items: center;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  background-color: var(--primary-color);
+  border-radius: 12px;
+}
+
+.drop-overlay-content strong {
   color: var(--text-primary);
   font-size: 16px;
 }
 
-/* 输入区域标题样式 */
-.input-section h3 {
-  margin-bottom: 8px;
-}
-
-/* 文本域样式 */
-:deep(.el-textarea__inner) {
-  font-family: 'Consolas', 'Monaco', monospace;
-  font-size: 14px;
-  line-height: 1.5;
-  resize: none;
-  white-space: pre;
-}
-
-/* 空状态提示样式 */
-.empty-tip {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background-color: #f5f7fa;
-  border-radius: 4px;
-  min-height: 200px;
-}
-
-/* 空状态内容样式 */
-.empty-content {
-  font-size: 14px;
-  color: #909399;
-}
-
-/* 数据信息样式 */
-.data-info {
-  margin-top: 8px;
-  padding: 8px;
-  background-color: #f0f9eb;
-  border-radius: 4px;
-  text-align: right;
-  color: #67c23a;
+.drop-overlay-content span {
+  color: var(--text-secondary);
   font-size: 13px;
 }
 
-/* 按钮样式 */
-:deep(.el-button) {
-  min-width: 80px;
-  height: 28px;
-  padding: 0 12px;
-  font-size: 13px;
+@media (max-width: 900px) {
+  .page-header {
+    align-items: flex-start;
+  }
+
+  .page-heading p {
+    display: none;
+  }
+
+  .table-section-heading {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
 }
 
-/* 按钮图标样式 */
-:deep(.el-button .el-icon) {
-  margin-right: 4px;
-  font-size: 14px;
-}
+@media (max-width: 720px) {
+  .page-container {
+    height: auto;
+    min-height: calc(100vh - 80px);
+    overflow: visible;
+  }
 
-/* 表格操作按钮样式 */
-.table-actions {
-  margin-bottom: 12px;
-  display: flex;
-  gap: 8px;
-  height: 32px;
-}
+  .page-container > .card {
+    overflow: visible;
+  }
 
-/* 选中行样式 */
-.custom-table tbody tr.selected-row {
-  background-color: #e6f7ff;
-}
+  .page-header {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
 
-/* 复选框样式 */
-.select-all-header input[type="checkbox"],
-.row-index-cell input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
-  cursor: pointer;
-}
+  .large-file-panel {
+    flex-wrap: wrap;
+  }
 
-/* 表格容器样式 */
-.table-container {
-  flex: 1;
-  overflow: auto;
-  border: 1px solid #e8e8e8;
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-}
+  .large-file-meta {
+    flex-basis: calc(100% - 58px);
+  }
 
-/* 自定义表格样式 */
-.custom-table {
-  width: 100%;
-  border-collapse: collapse;
-  background-color: #ffffff;
-  table-layout: auto;
-  border: 1px solid #e0e0e0;
-  border-radius: 6px;
-  overflow: hidden;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
+  .table-section {
+    min-height: 520px;
+  }
 
-/* 表头样式 */
-.table-header {
-  background-color: #f5f7fa;
-  border-bottom: 2px solid #1890ff;
-}
-
-/* 表头单元格样式 */
-.table-header th {
-  padding: 12px;
-  text-align: center;
-  font-weight: 600;
-  font-size: 14px;
-  color: #333333;
-  border-left: 1px solid #e0e0e0;
-  border-right: 1px solid #e0e0e0;
-  border-bottom: 2px solid #1890ff;
-  border-top: 1px solid #e0e0e0;
-  white-space: nowrap;
-  overflow: visible;
-  text-overflow: clip;
-  transition: all 0.2s ease;
-  cursor: pointer;
-  min-width: 120px;
-}
-
-/* 左上角全选表头样式 */
-.table-header th.select-all-header {
-  min-width: 60px !important;
-  width: 60px;
-  user-select: none;
-  background-color: #ebeef5;
-}
-
-.table-header th.select-all-header:hover {
-  background-color: #dcdfe6;
-}
-
-/* 第一个表头单元格样式 */
-.table-header th:first-child {
-  border-left: none;
-}
-
-/* 最后一个表头单元格样式 */
-.table-header th:last-child {
-  border-right: none;
-}
-
-/* 表头悬停样式 */
-.table-header th:hover {
-  background-color: #f0f0f0;
-}
-
-/* 表头选中样式 */
-.table-header th.selected-header {
-  background-color: #1890ff;
-  color: white;
-  border-right: 1px solid #1890ff;
-  border-left: 1px solid #1890ff;
-}
-
-/* 第一个选中的表头单元格样式 */
-.table-header th.selected-header:first-child {
-  border-left: none;
-}
-
-/* 最后一个选中的表头单元格样式 */
-.table-header th.selected-header:last-child {
-  border-right: none;
-}
-
-/* 表格行样式 */
-.custom-table tbody tr {
-  transition: background-color 0.2s ease;
-}
-
-/* 表格偶数行样式 */
-.custom-table tbody tr:nth-child(even) {
-  background-color: #fafafa;
-}
-
-/* 表格行悬停样式 */
-.custom-table tbody tr:hover {
-  background-color: #f5f5f5;
-}
-
-/* 表格单元格基础样式 */
-.row-index-cell {
-  background-color: #f5f7fa;
-  color: #909399;
-  font-weight: bold;
-  text-align: center;
-  user-select: none;
-  width: 60px;
-}
-
-/* 表格单元格样式 */
-.custom-table tbody td {
-  padding: 10px 6px;
-  text-align: center;
-  border-left: 1px solid #e0e0e0;
-  border-right: 1px solid #e0e0e0;
-  border-bottom: 1px solid #e0e0e0;
-  border-top: 1px solid #e0e0e0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-sizing: border-box;
-  height: 40px;
-  vertical-align: middle;
-  transition: all 0.2s ease;
-}
-
-/* 第一个表格单元格样式 */
-.custom-table tbody td:first-child {
-  border-left: none;
-}
-
-/* 最后一个表格单元格样式 */
-.custom-table tbody td:last-child {
-  border-right: none;
-}
-
-/* 第一行表格单元格样式 */
-.custom-table tbody tr:first-child td {
-  border-top: none;
-}
-
-/* 最后一行表格单元格样式 */
-.custom-table tbody tr:last-child td {
-  border-bottom: none;
-}
-
-/* 选中列/选中行单元格样式 */
-.custom-table tbody td.selected-column {
-  background-color: #e6f7ff;
-  border-left: 3px solid #1890ff;
-  border-right: 1px solid #c0c0c0;
-  border-top: 1px solid #c0c0c0;
-  border-bottom: 1px solid #c0c0c0;
-  color: #333;
-}
-
-/* 选中列悬停样式 */
-.custom-table tbody tr:hover td.selected-column {
-  background-color: #bae7ff;
-  border-right: 1px solid #c0c0c0;
-  border-top: 1px solid #c0c0c0;
-  border-bottom: 1px solid #c0c0c0;
-}
-
-/* 单元格输入框样式 */
-.cell-input {
-  width: 100%;
-  height: 40px;
-  border: none;
-  background-color: transparent;
-  text-align: center;
-  font-size: 14px;
-  font-family: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  padding: 0 12px;
-  border-radius: 4px;
-  transition: all 0.2s ease;
-  box-sizing: border-box;
-  resize: none;
-  white-space: pre-wrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 40px;
-}
-
-/* 单元格输入框悬停样式 */
-.cell-input:hover {
-  background-color: #f5f5f5;
-}
-
-/* 单元格输入框聚焦样式 */
-.cell-input:focus {
-  background-color: #ffffff;
-  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.2);
-  outline: none;
+  .table-title-group h3 {
+    max-width: 70vw;
+  }
 }
 </style>
